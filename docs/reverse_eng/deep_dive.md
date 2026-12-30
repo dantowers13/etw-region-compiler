@@ -2852,6 +2852,59 @@ vanilla's line colour, the median under vanilla's own land-land border pixels, (
 coasts are left to the parchment's pale sea. Shipped in the pack as
 `campaign_maps\global_map\europe_map.tga`. 750 pixels.
 
+### 11.16 The Ya'rubid crash: suspects from the code (2026-12-30, nothing tested in game)
+
+From the repo alone (no game files, build or save), so these are leads, not a cause.
+
+**The faction itself is not odd.** The `yarubid` spec has the shape of the other four Arabian /
+Egyptian ones (8 posts, 5 candidates, general + 4 units, the same two Moroccan agents, template
+mamelukes) and is independent like Diriyah and Banu Khalid. What is unusual is its region. Also,
+only the Ya'rubids were played on `m1d_balance`, so nothing shows yet that the crash is theirs.
+`+0x83c9c3` lies among the campaign AI sites already known (+0x884087, +0x8ada40, +0x8df200).
+
+1. **Oman's areas (only Oman): half refuted, half fixed.** `patrol()` gives a void parent's child an
+   entry for its main area only, so by the code Oman has entries for its first and last areas (the
+   Musandam tip brought its own) and none for the Abu Dhabi and Masirah islands. That gap is
+   probably harmless: vanilla's `unexplorable` has 61 areas and 26 entries (9.3) and plays. What was
+   wrong: other regions' points near the tip went on facing Jawf. `move_area_startpos` now
+   retargets them, as `patrol()` does for a split.
+2. **A false Oman-Jawf border and land link: reproduced, fixed.** The move left Jawf's AI
+   boundaries alone, so the stale one with Oman (10.27) stayed and `patch_trade_network` built a
+   land link from it, joining Rustaq to Tabuk. Since 11.15 the two ends have different owners.
+   `move_area_boundaries` drops or hands over the boundaries src had only through the area.
+3. **Clones sharing agents (any campaign): reproduced, fixed.** 10.25 cleared the garrison army on cloned settlements
+   (SGR [12], CAI_GARRISONABLE [0]) but `patch_startpos` kept the agents (SGR [14],
+   CAI_GARRISONABLE [2]); both are now cleared, on forts too. It only bites if a template's capital
+   holds an agent. Armenia's clones are clear (give_army asserts it); Khiva (persia),
+   Banjar (ceylon) and the other templates' are unchecked: check_factions only caught an agent of
+   another owner, and 11.15's scan compared against the base, which would already have the sharing.
+   Fits +0x4f2c13 having happened once before any of these factions existed.
+4. **The field assassin (all five).** Morocco's stands in the field; Wallachia's and Moldavia's
+   agents, which played for years, were copied from a capital. Any field state give_army does not
+   reset comes along. Not reproduced: it takes the game files (`agent-state` in the checker lists
+   fields these agents set and others leave empty).
+
+The `mameluks` permission fixed in 11.15 is a recruitment row, an unlikely cause of a dead container.
+
+`tests/unit/test_build_defects.py` runs the real build functions on a small made-up startpos and
+failed on 1-3 before the fixes. It shows the defects exist, not that they cause the crash.
+check_factions now fails a build in which two garrisons claim one army or agent;
+`scripts/crash_suspects.py` (read-only) tests all four on a build or save against vanilla
+(`--strict` exits 1 on any finding).
+Retest, in order:
+
+1. `python scripts/crash_suspects.py out/m1d_balance/startpos.esf --baseline
+   data/campaigns/main/startpos_vanilla.esf`, then the same on the kept crash save.
+2. Load `yarubid_crash_20261025_2227.empire_save` three times. If it dies on load every time, the
+   damage is in the save and fixes can be tried on it without playing.
+3. Rebuild from the split step (batch 3 onwards; an existing build or save keeps the defects), then a
+   new Ya'rubid campaign, five end turns.
+4. If that crashes, play five turns of the same build as a far-off faction (Britain). A crash
+   there means it is the build, not playing the Ya'rubids (the AI walks Oman's data in every
+   campaign, so this does not clear suspects 1 and 2).
+5. Then rebuild without `musandam` (`--split najd hejaz oman al_hasa`) and repeat: if the crash
+   goes, it is suspect 1 or 2.
+
 ## 12. Batch 4: Scandinavia, the islands, then the border audit (plan, 2026-10-25)
 
 Survey of the Europe theatre (game-dir `out/split_planning_europe`: `survey.json`, `view_med.png`,

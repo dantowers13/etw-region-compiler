@@ -1683,6 +1683,7 @@ def move_area_regions_esf(root, spec) -> dict:
         f"{spec['src']} area {ai} shares its faces with another area"
     poly = m.area_polygon(si, ai)
     na = len(d_areas)
+    before = region_neighbours(m, si)
     remap = {packed(si, ai): packed(di, na)}
     remap.update({packed(si, k): packed(si, k - 1) for k in range(ai + 1, len(s_areas))})
     area = s_areas.pop(ai)
@@ -1707,9 +1708,17 @@ def move_area_regions_esf(root, spec) -> dict:
             defaults += 1
     m.set_region_bbox(si)
     m.set_region_bbox(di)
+    src_nb = region_neighbours(m, si)
     print(f"regions.esf: {spec['src']} area {ai} ({poly.area:.2f}) -> {spec['dst']} area {na}; runs renamed on "
           f"{runs} outlines, {tags} quadtree leaves retagged, {defaults} leaf defaults")
-    return {"si": si, "di": di, "ai": ai, "na": na, "poly": poly, "names": names}
+    return {"si": si, "di": di, "ai": ai, "na": na, "poly": poly, "names": names,
+            "src_nb": src_nb, "lost_nb": before - src_nb - {si}}
+
+
+def region_neighbours(m, ri: int) -> set[int]:
+    """The regions a region's stored outline runs touch."""
+    return {nb >> 16 for a in m.areas(ri) for ol in a[7].children for nb, _, _ in m.stored_runs(ol)
+            if nb != NONE and nb >> 16 != ri}
 
 
 def move_area_startpos(sp, spec, info) -> None:
@@ -1780,6 +1789,77 @@ def move_area_startpos(sp, spec, info) -> None:
     print(f"startpos: HLCI {moved} -> {spec['dst']} (area {info['na']}); border patrol entry moved with "
           f"{len(kept)} points ({dropped} facing {spec['dst']} dropped), {unfaced} of {spec['dst']}'s points "
           f"no longer face {spec['src']}")
+
+    # everyone else's points near the area that faced src now face dst (as patrol() does for a
+    # split), and src and dst no longer face each other if only the area joined them
+    retargeted = 0
+    d_lost = info["di"] in info["lost_nb"]
+    for o in gb.children:
+        b = find(o, "CAI_BORDER_PATROL_ANALYSIS")
+        if b is None:
+            continue
+        own = b.children[0].value
+        if own in (s_ai, d_ai):
+            if d_lost:
+                drop_faced(b, d_ai if own == s_ai else s_ai)
+            continue
+        for node in find_all_points(b):
+            nb = list(node.children[2].value)
+            if s_ai in nb and near.contains(Point(node.children[0].value / FIXED, node.children[1].value / FIXED)):
+                set_list(node.children[2], list(dict.fromkeys(d_ai if v == s_ai else v for v in nb)))
+                retargeted += 1
+    print(f"border patrol: {retargeted} points of other regions now face {spec['dst']}")
+    move_area_boundaries(sp, spec, info)
+
+
+def drop_faced(analysis, ai: int) -> None:
+    """Take a region out of what an analysis's points face; a point facing nothing goes."""
+    for e in find(analysis, "CAI_BORDER_PATROL_ANALYSIS_SPECIFIC_AREAS").children:
+        lst = next(n for n in e[0].children if isinstance(n, ESFNode))
+        kept = []
+        for pt in lst.children:
+            faced = pt[0].children[2]
+            if ai in faced.value:
+                set_list(faced, [v for v in faced.value if v != ai])
+                if not faced.value:
+                    continue
+            kept.append(pt)
+        lst.children = kept
+
+
+def move_area_boundaries(sp, spec, info) -> None:
+    """The AI boundaries src had only through the moved area. Kept, Jawf still bordered Oman, and
+    patch_trade_network made a land link of it (deep_dive 11.16). One with dst is dropped, and so is
+    one dst already has with that neighbour; any other becomes dst's."""
+    items = find(sp, "CAI_WORLD_REGIONS").children
+    ai_of = [it[2].value for it in items]
+    s_ai, d_ai = ai_of[info["si"]], ai_of[info["di"]]
+    b_node = find(sp, "CAI_WORLD_REGION_BOUNDARIES")
+    ends = lambda it: [c.value for c in find(it, "CAI_REGION_BOUNDARY").children[:2]]
+    lists = {ai: find(it, "CAI_REGION").children[7] for ai, it in zip(ai_of, items)}
+    dropped, handed = [], []
+    for oi in sorted(info["lost_nb"]):
+        o_ai = ai_of[oi]
+        has_dst = any(set(ends(it)) == {d_ai, o_ai} for it in b_node.children)
+        for it in [it for it in b_node.children if set(ends(it)) == {s_ai, o_ai}]:
+            bb = find(it, "CAI_REGION_BOUNDARY")
+            if bb.children[3].value:                  # a strait crossing shares no outline
+                continue
+            bid = it[1].value
+            set_list(lists[s_ai], [v for v in lists[s_ai].value if v != bid])
+            if o_ai == d_ai or has_dst:
+                set_list(lists[o_ai], [v for v in lists[o_ai].value if v != bid])
+                b_node.children.remove(it)
+                dropped.append((info["names"][oi], bid))
+            else:
+                set_int(bb.children[ends(it).index(s_ai)], d_ai)
+                set_list(lists[d_ai], list(lists[d_ai].value) + [bid])
+                handed.append((info["names"][oi], bid))
+    used = all_ints(sp) if dropped else set()
+    for nm, bid in dropped:
+        if bid in used:
+            print(f"  WARNING: {bid}, the dropped {spec['src']}-{nm} boundary, still occurs in the startpos")
+    print(f"startpos: {spec['src']}'s boundaries through the area: dropped {dropped}, handed to {spec['dst']} {handed}")
 
 
 def move_area_pathfinding(pf_root, spec, info) -> None:
