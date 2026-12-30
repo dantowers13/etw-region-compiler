@@ -2934,3 +2934,35 @@ Decisions (user):
   border, borders without a passable crossing, stale AI boundaries such as Oman-Jawf). Our own
   splits are rebuilt from their specs; stray pieces move with `move_area`; vanilla-only borders
   need a land-transfer tool, built only if the audit asks for it.
+
+### 12.1 Tidied borders (2026-12-30, nothing tested in game)
+
+The user found the split borders "unhuman": ruler legs, sharp panhandles, regions that do not line
+up. The cause is that `split_region.py` cut exactly along the hand-drawn polylines, each drawn on
+its own. `compiler/tidy.py` now works on the two pieces between `plan_split` and the rings, so
+everything derived (rings, quadtree, faces, border strip, AI boundaries, patrol points, border
+splines) comes from the tidied shape:
+
+* **strips**: land of either piece narrower than 2.4 lying along the other goes to the other, as
+  does a tongue narrower than 4 that is 2.5 times longer than wide. A border strip in pathfinding
+  is 1.0 wide in 2.0 cells, so narrower land is mostly border. This also closes what a parent
+  keeps between a child and an earlier child whose line was drawn (or smoothed) differently;
+* **ends**: a border ending within 1.2 of a point where the parent's neighbour changes ends there;
+* **line**: Gaussian smoothing (2 units) and slight bends on straight legs, phases hashed from the
+  end points, so a rebuild repeats them. Towns (existing ones and every position in `SPECS`),
+  rivers, inner mountain zones, the `avoid` gap and the grid's edge (`min_y`) hold the line back.
+
+The parent's own outline never moves: vanilla borders, coasts and Jawf's edge are as before.
+`--drawn-borders` cuts along the drawn lines as builds up to here did.
+
+**With 11.16.** The tidying is done before any AI record is made, and `move_area_*` reads the stored
+runs of the final shape. One new case: a border lined up on a corner can end a contact while a patrol
+point within 0.5 of the corner still faces the old neighbour; `settle_faces` corrects those.
+`tests/unit/test_tidy_borders.py` runs batch 3 (najd, hejaz, oman, al_hasa, musandam) and random
+splits through the real build functions on a made-up regions.esf and startpos: AI boundaries, stored
+runs, quadtree tags and patrol points match the final shapes, and Oman does not border Jawf.
+
+Not covered: `split_pathfinding` and the splines on real data (they need the game files), and the
+real coastlines. The impassable fringe between Jawf and Arabia (10.26) is unchanged: that gap is
+pathfinding work. Rebuild every batch from its first split, not on top of a drawn-border build,
+and read the "border tidied" line of each split.
