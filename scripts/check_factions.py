@@ -196,6 +196,11 @@ for R in regs.values():
     if any(char_fac.get(c) != R.children[19].value for c in sgr.children[14].value):
         bad.append(R.children[0].value + " (agents)")
 check(not bad, f"settlement garrisons and agents are their owner's, placed there ({len(bad)} wrong: {bad[:5]})")
+# an army or agent stands in one place: cloned settlements that kept the template's crashed the AI
+# when it moved or died (deep_dive 10.25, 11.16)
+from crash_suspects import World, shared_garrison
+bad = list(shared_garrison(World(root)))
+check(not bad, f"no army or agent is claimed by two garrisons ({len(bad)} wrong: {bad[:5]})")
 mobs = {it[3].value: it for it in find_fast(root, "CAI_WORLD_RESOURCE_MOBILES").children}
 uset = set(unit_ids)
 bad = [m for m, it in mobs.items() if sub(it, "CAI_RESOURCE_MOBILE").children[10].value not in armies | {0: 0}]

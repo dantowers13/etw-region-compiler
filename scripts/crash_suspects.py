@@ -11,13 +11,15 @@ Read-only. check_factions.py covers what a build must satisfy; this looks at wha
   garrison-agents  agents listed in a settlement that do not name it back
   double-owner     an AI object in the BLOCK_OWNS of more than one owner, or twice in one
   ai-lists         AI mobiles listed by a faction, region, theatre or garrison that do not exist
+  agent-state      fields set on an agent in a settlement that four in five such agents leave empty
   ai-area          settlements whose AI area (CAI_SITUATED [4]) is also a different region's
 
     python scripts/crash_suspects.py out/m1d_balance/startpos.esf \\
         --baseline data/campaigns/main/startpos_vanilla.esf --focus oman
 
 With --baseline, what vanilla also has is counted but not listed: vanilla plays, so only the rest
-is suspect. A finding is a lead, not a proof. --focus lists findings naming those regions first.
+is suspect. A finding is a lead, not a proof. --strict exits 1 if anything is listed or a check could
+not run, to gate a build. --focus lists findings naming those regions first.
 Saves (.empire_save) are the same format; compare one with the build it was started on.
 """
 
@@ -200,6 +202,39 @@ def ai_lists(w: World):
             yield f"{who} lists missing mobiles {gone}"
 
 
+def agent_state(w: World):
+    """Morocco's assassin was copied out of the field (deep_dive 11.16): what a settlement's agents
+    normally leave at 0 or empty but this one has set may be left over from there."""
+    home = {}
+    for it in w.items("REGIONS_ARRAY"):
+        R = sub(it, "REGION")
+        for c in sub(R.children[5], "SIEGEABLE_GARRISON_RESIDENCE").children[14].value:
+            home[c] = R.children[0].value
+    mobiles = {it[3].value: it for it in w.items("CAI_WORLD_RESOURCE_MOBILES")}
+    recs = collections.defaultdict(list)            # record -> [(agent, its values)]
+    values = lambda x: [c.value if isinstance(c, ESFPrimitive) else None for c in kids(x)]
+    for it in w.items("FACTION_ARRAY"):
+        ca = sub(sub(it, "FACTION"), "CHARACTER_ARRAY")
+        for c in ca.children if ca is not None else []:
+            ch = sub(c, "CHARACTER")
+            if ch.children[2].value in home:
+                recs["CHARACTER"].append((f"{home[ch.children[2].value]} {ch.children[3].value}", values(ch)))
+                if isinstance(ch.children[0], ESFNode):
+                    recs[ch.children[0].tag].append((recs["CHARACTER"][-1][0], values(ch.children[0])))
+    for it in w.items("CAI_WORLD_SETTLEMENTS"):
+        where = w.name(sub(it, "CAI_SITUATED").children[2].value)
+        for m in sub(it, "CAI_GARRISONABLE").children[2].value:
+            crm = sub(mobiles[m], "CAI_RESOURCE_MOBILE") if m in mobiles else None
+            if crm is not None:
+                recs["CAI_RESOURCE_MOBILE"].append((f"{where} agent", values(crm)))
+    for tag, rows in recs.items():
+        for i in range(max(len(v) for _, v in rows)):
+            is_set = [who for who, v in rows if i < len(v) and v[i]]
+            if is_set and len(is_set) <= len(rows) / 5:
+                for who in is_set:
+                    yield f"{who}: {tag} [{i}] is set"
+
+
 def ai_area(w: World):
     by = collections.defaultdict(set)
     for it in w.items("CAI_WORLD_SETTLEMENTS"):
@@ -211,7 +246,7 @@ def ai_area(w: World):
 
 
 CHECKS = {f.__name__.replace("_", "-"): f for f in (
-    patrol_areas, patrol_facing, stale_boundary, shared_garrison, garrison_agents, double_owner, ai_lists, ai_area)}
+    patrol_areas, patrol_facing, stale_boundary, shared_garrison, garrison_agents, double_owner, ai_lists, agent_state, ai_area)}
 
 
 def run(root) -> dict[str, list[str] | str]:
@@ -246,17 +281,26 @@ def report(found: dict, base: dict | None, focus: list[str], limit: int) -> list
     return lines
 
 
+def suspicious(found: dict, base: dict | None) -> bool:
+    """Whether any check failed to run or found something the baseline lacks."""
+    known = {k: set(v) for k, v in (base or {}).items() if not isinstance(v, str)}
+    return any(isinstance(got, str) or set(got) - known.get(name, set()) for name, got in found.items())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("file", type=Path, help="startpos.esf or .empire_save")
     ap.add_argument("--baseline", type=Path, help="a file that plays (vanilla startpos, or the save's own build)")
     ap.add_argument("--focus", nargs="*", default=["oman"], help="region names to list first")
     ap.add_argument("--limit", type=int, default=25, help="findings listed per check")
+    ap.add_argument("--strict", action="store_true", help="exit 1 on any finding (beyond the baseline)")
     a = ap.parse_args()
     found = run(ESFReader(a.file).read_root())
     base = run(ESFReader(a.baseline).read_root()) if a.baseline else None
     print(f"{a.file}" + (f" against {a.baseline}" if a.baseline else ""))
     print("\n".join(report(found, base, a.focus, a.limit)))
+    if a.strict and suspicious(found, base):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

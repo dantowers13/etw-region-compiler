@@ -78,6 +78,23 @@ def test_defect_is_found(check, change, text):
     assert any(text in x for x in cs.run(world(**change))[check])
 
 
+def test_agent_state_flags_the_odd_one_out():
+    """Six agents in settlements, one of them still carrying a field value the others leave at 0."""
+    char = lambda cid, field: [rec("CHARACTER", 0, 0, cid, "assassin", field, 0, 0, 500 + cid)]
+    region = lambda cid: [rec("REGION", f"r{cid}", 0, 0, 0, 0, rec("SETTLEMENT", rec(
+        "SIEGEABLE_GARRISON_RESIDENCE", 0, 500 + cid, *[0] * 12, [cid])))]
+    root = rec("ROOT", arr("REGIONS_ARRAY", *[region(c) for c in range(1, 7)]),
+               arr("FACTION_ARRAY", [rec("FACTION", arr("CHARACTER_ARRAY", *[
+                   char(c, 9 if c == 4 else 0) for c in range(1, 7)]))]))
+    assert cs.run(root)["agent-state"] == ["r4 assassin: CHARACTER [4] is set"]
+
+
+def test_strict_gate():
+    clean = {"a": ["old"], "b": []}
+    assert not cs.suspicious(clean, {"a": ["old"], "b": []})
+    assert cs.suspicious(clean, None) and cs.suspicious({"a": "IndexError"}, clean)
+
+
 def test_missing_mobile_is_found():
     w = world()
     cs.nodes(w, "CAI_WORLD_RESOURCE_MOBILES")[0].children.pop()

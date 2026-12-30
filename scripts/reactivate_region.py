@@ -1080,6 +1080,7 @@ def patch_startpos(root, spec: RegionSpec, cai_region_idx: int, cai_region_ai_id
     # [12] is the garrison ARMY's id (0 in 75 vanilla settlements), as for forts below: kept,
     # every clone claimed the template's army (see CAI_GARRISONABLE further down)
     set_int(sgr.children[12], 0)
+    set_list(sgr.children[14], [])       # and [14] its agents' character ids (deep_dive 11.16)
     set_str(st.children[1].children[0], f"start_pos_settlements_onscreen_name_{spec.settlement_key}")
     if spec.settlement_tier is None:
         spec.settlement_tier = st.children[2].value
@@ -1235,6 +1236,7 @@ def patch_startpos(root, spec: RegionSpec, cai_region_idx: int, cai_region_ai_id
     # Kept, every clone claimed the template's army; when the template's settlement fell the
     # army died and the AI walked the clone's garrison into it (_purecall, +0xd96afe)
     set_int(find(c, "CAI_GARRISONABLE").children[0], 0)
+    set_list(find(c, "CAI_GARRISONABLE").children[2], [])       # the agents' mobiles, SGR[14]'s AI side
     cs = find(c, "CAI_SETTLEMENT")
     set_list(cs.children[0], settlement_bslots)
     set_int(cs.children[2], settlement_id)
@@ -2169,6 +2171,7 @@ def add_fort_obstacles(sp_root, gc: GridClones, regions_root, spec: RegionSpec, 
         # template's value made several forts claim one army, which crashed campaign
         # load. Two of the 15 vanilla forts carry 0 here, so "no garrison" is legal.
         set_int(sgr.children[12], 0)
+        set_list(sgr.children[14], [])
         fort = f[2]
         set_int(fort.children[0], FORT_PARK[0])
         set_int(fort.children[1], FORT_PARK[1])
@@ -2185,6 +2188,7 @@ def add_fort_obstacles(sp_root, gc: GridClones, regions_root, spec: RegionSpec, 
             garr = find(c, "CAI_GARRISONABLE")
             if garr is not None:   # the AI side of the garrison cleared above
                 set_int(garr.children[0], 0)
+                set_list(garr.children[2], [])
             ai_id = ids.cai()
             for j, ch in enumerate(c):
                 if isinstance(ch, ESFPrimitive) and ch.type_tag in U4_FAMILY and j < 6:
