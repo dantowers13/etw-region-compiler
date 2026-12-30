@@ -38,11 +38,12 @@ from shapely.strtree import STRtree
 from shapely.ops import unary_union
 
 from etwpc.compiler.mesh import NONE, Mesh, packed
+from etwpc.compiler.tidy import MIN_CORNER, tidy_split
 from etwpc.io.esf_reader import ESFReader
 from etwpc.io.esf_types import ESFNode, ESFPrimitive
 from etwpc.io.esf_writer import ESFWriter
 from reactivate_region import (  # noqa: E402
-    IdPool, all_ints, clear_bdi, deep_copy, find, roundtrip_ok, set_bool, set_int, set_list, set_str, set_v2,
+    SPECS as REGION_SPECS, IdPool, all_ints, clear_bdi, deep_copy, find, roundtrip_ok, sas_of, set_bool, set_int, set_list, set_str, set_v2,
 )
 from add_region import (  # noqa: E402
     REGION_ANALYSIS_DESIRE, add_region_memberships, find_all_points,
@@ -261,7 +262,20 @@ def side_polygon(cut, inside_xy, far=400.0):
     raise RuntimeError("could not orient the cut line")
 
 
-def split_regions_esf(root, spec) -> dict:
+def town_points(m: Mesh, ri: int) -> list[tuple[float, float]]:
+    """Every place a tidied border must leave on its side: the region's settlement and slots,
+    and every position the build (reactivate_region SPECS) gives a new one."""
+    pts = []
+    sas = sas_of(m.regs[ri])
+    if sas is not None:
+        pts += [tuple(sas.children[0].value)] + [tuple(sl[2].value) for sl in sas.children[2].children]
+    for s in REGION_SPECS.values():
+        pts += (s.positions or {}).values()
+        pts += [t[2] for t in (s.transfers or {}).values() if t[2] is not None]
+    return pts
+
+
+def split_regions_esf(root, spec, tidy: bool = True) -> dict:
     m = Mesh(root)
     names = [m.name(i) for i in range(len(m.regs))]
     pi = names.index(spec["parent"])
@@ -320,10 +334,15 @@ def split_regions_esf(root, spec) -> dict:
     # outlines along its edge, as along an interior river) moves whole, and a ring edge may
     # not double as such an outline: the line keeps INNER_MARGIN off it, on the side that
     # covers most of it
+    inner, outer = [], []
     for k in range(len(p_areas)):
         a = m.area_polygon(pi, k)
-        if k == mi or a.is_empty or ring_poly.intersection(a).area <= 0.5 * a.area:
+        if k == mi or a.is_empty:
             continue
+        if ring_poly.intersection(a).area <= 0.5 * a.area:
+            outer.append(a)
+            continue
+        inner.append(a)
         cov = side.intersection(a).area / a.area
         if 1e-6 < cov < 1 - 1e-6 or side.boundary.distance(a) < INNER_MARGIN:
             grown = a.buffer(INNER_MARGIN, join_style=2)
@@ -332,6 +351,27 @@ def split_regions_esf(root, spec) -> dict:
     near_r =unary_union([rp for rp in (m.area_polygon(riv, ai) for ai in range(len(m.areas(riv))))
                           if not rp.is_empty and rp.intersects(ring_poly.buffer(1.0))])
     child, parent, conv = plan_split(ring_poly, rivers, near_r, side, spec.get("snap", SLIVER_W))
+    if tidy and all(g.geom_type == "Polygon" and not g.interiors for g in (child, parent)):
+        # (deep_dive 12.1) thin strips absorbed, ends lined up with existing borders, line smoothed
+        nb = [own0.get((R[(k + 1) % len(R)], R[k]), NONE) for k in range(len(R))]
+        # land that must stay as cut, and lines the border must follow: the void gap, the grid's edge
+        gaps = [unary_union([m.area_polygon(names.index(nm), k) for k in range(len(m.areas(names.index(nm))))]).buffer(gap)
+                for nm, gap in spec.get("avoid", {}).items()]
+        pins = [g.boundary for g in gaps]
+        if "min_y" in spec:
+            gaps.append(shapely.box(-1e4, -1e4, 1e4, spec["min_y"]))
+            pins.append(LineString([(-1e4, spec["min_y"]), (1e4, spec["min_y"])]))
+        child, parent, rep = tidy_split(
+            child, parent, towns=town_points(m, pi) + [spec["child_side"]],
+            rivers=[rp for ai, rp in rivers.items() if ai not in conv], blocks=inner + gaps, sticky=outer,
+            junctions=[m.V(R[k]) for k in range(len(R)) if nb[k] != nb[k - 1]],
+            pin=unary_union(pins) if pins else None)
+        side = side.union(child).difference(parent)
+        print(f"  border tidied: {rep['strips']} thin strips absorbed ({rep['strip_area']:.1f}), {rep['lined_up']} ends "
+              f"lined up; sharpest corner {rep['corner_before']:.0f} -> {rep['corner_after']:.0f} degrees, longest straight "
+              f"stretch {rep['straight_before']:.1f} -> {rep['straight_after']:.1f}")
+        if rep["corner_after"] < MIN_CORNER:
+            print(f"  WARNING: a corner stays sharper than {MIN_CORNER:.0f} degrees (a town, river or coast is in the way)")
     for nm, g in (("child", child), ("parent", parent)):
         parts = [(round(x.area, 6), tuple(round(c, 3) for c in x.representative_point().coords[0]),
                   [round(Polygon(h).area, 6) for h in getattr(x, "interiors", [])]) for x in getattr(g, "geoms", [g])]
@@ -658,7 +698,7 @@ def split_regions_esf(root, spec) -> dict:
             "child_poly": cpoly, "border": [m.V(v) for v in border_v],
             "child_nb": neighbour_lengths(ci), "parent_nb": neighbour_lengths(pi),
             "child_bbox": cbox, "child_areas_poly": child_areas_poly, "parent_areas_poly": parent_areas_poly,
-            "side": side, "border_land": land_lines, "main_old": mi, "parent_main": pm,
+            "side": side, "tidy": tidy, "border_land": land_lines, "main_old": mi, "parent_main": pm,
             # where pathfinding records count as the child's: its side of the line, less the
             # parent's land (its bank of a river), plus the child's land
             "child_half": unary_union([side.difference(ppoly), cpoly]),
@@ -913,7 +953,8 @@ def split_pathfinding(pf_root, sp, spec, info) -> None:
     # the strip runs only where the two regions' land meets: along a border river each
     # region's land touches the river's own records, as vanilla's (deep_dive 10.15)
     land = [LineString(x) for x in info["border_land"]]
-    strip = unary_union(land).buffer(STRIP_HALF) if land else Polygon()
+    # mitred: one corner per bend of the line, where a round join adds points 0.03 apart
+    strip = unary_union(land).buffer(STRIP_HALF, join_style=2 if info["tidy"] else 1) if land else Polygon()
     item = find(sp, "CAMPAIGN_PATHFINDER").children[0].children[PF_GRID]
     osys = ObstacleSystem(item)
     ob_cells = {(p >> 16, p & 0xFFFF) for p, _ in osys.pairs}
@@ -1512,6 +1553,7 @@ def split_startpos(sp, spec, info, ids: IdPool) -> None:
 
     items.append(item)
     patrol(sp, spec, info, ai_of, new_ai, ids)
+    settle_faces(sp, p_ai, new_ai, set(other_of.values()))
     add_region_memberships(sp, {"new_bbox": info["child_bbox"]}, item, new_ai, DORMANT_TEMPLATE, ids)
     for t in find(sp, "CAI_WORLD_THEATRES").children:
         if t[1].value in cr.children[0].value:
@@ -1663,6 +1705,34 @@ def patrol(sp, spec, info, ai_of, new_ai, ids: IdPool) -> None:
     set_list(analyser.children[1], list(analyser.children[1].value) + [new_ai, new_id])
     print(f"border patrol: belief {new_id}; {moved_pts} of the parent's main-area points moved to the child; "
           f"neighbour points re-targeted {retargeted}; coast points made {coast_pts}")
+
+
+def settle_faces(sp, p_ai: int, c_ai: int, before: set[int]) -> None:
+    """Patrol points follow the final borders. patrol() sorts points by where they lie, so at a
+    corner where three regions meet a point can go on facing a region its own no longer
+    borders: a neighbour's then face the child instead of the parent (or the other way
+    round), the parent's and the child's own stop facing it. `before`: the parent's neighbours before the split."""
+    pairs = {frozenset(c.value for c in find(it, "CAI_REGION_BOUNDARY").children[:2])
+             for it in find(sp, "CAI_WORLD_REGION_BOUNDARIES").children}
+    pool = find(find(sp, "CAI_INTERFACE"), "CAI_BDI_POOL_BELIEFS")
+    by_ai = {b.children[0].value: b for b in (find(o, "CAI_BORDER_PATROL_ANALYSIS") for o in pool.children) if b is not None}
+    changed = 0
+    for o in before:
+        for mine, other in ((p_ai, c_ai), (c_ai, p_ai)):
+            if frozenset((o, mine)) in pairs:
+                continue
+            if frozenset((o, other)) in pairs and o in by_ai:
+                for node in find_all_points(by_ai[o]):
+                    nb = list(node.children[2].value)
+                    if mine in nb:
+                        set_list(node.children[2], list(dict.fromkeys(other if v == mine else v for v in nb)))
+                        changed += 1
+            for a, b in ((mine, o), (o, mine)):
+                if a in by_ai and any(b in n.children[2].value for n in find_all_points(by_ai[a])):
+                    drop_faced(by_ai[a], b)
+                    changed += 1
+    if changed:
+        print(f"border patrol: {changed} corrections where regions no longer touch")
 
 
 # ─── moving an area between two existing regions ─────────────────────────────
@@ -1913,6 +1983,8 @@ def main():
                     help="give the child its own path id and border strip (S2); without it pathfinding is untouched")
     ap.add_argument("--copy-from", type=Path, help="copy pathfinding.esf (without S2) / *.pack from this build dir")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--drawn-borders", action="store_true",
+                    help="cut exactly along the drawn lines (builds before deep_dive 12.1), without tidying them")
     a = ap.parse_args()
     names = [x for n in a.split for x in {"batch1": BATCH1, "batch2": BATCH2, "batch3": BATCH3}.get(n, [n])]
     a.out.mkdir(parents=True, exist_ok=True)
@@ -1936,7 +2008,7 @@ def main():
                 move_area_pathfinding(pf, spec, info)
             continue
         print(f"== split {spec['parent']} -> {spec['child']} ==")
-        info = split_regions_esf(reg, spec)
+        info = split_regions_esf(reg, spec, tidy=not a.drawn_borders)
         split_startpos(sp, spec, info, ids)
         if pf is not None:
             (open_void_pathfinding if spec.get("void_parent") else split_pathfinding)(pf, sp, spec, info)
