@@ -2852,6 +2852,51 @@ vanilla's line colour, the median under vanilla's own land-land border pixels, (
 coasts are left to the parchment's pale sea. Shipped in the pack as
 `campaign_maps\global_map\europe_map.tga`. 750 pixels.
 
+### 11.16 The Ya'rubid crash: suspects from the code (2026-12-30, nothing tested in game)
+
+From the repo alone (no game files, build or save), so these are leads, not a cause.
+
+**The faction itself is not odd.** The `yarubid` spec has the shape of the other four Arabian /
+Egyptian ones (8 posts, 5 candidates, general + 4 units, the same two Moroccan agents, template
+mamelukes) and is independent like Diriyah and Banu Khalid. What is unusual is its region. Also,
+only the Ya'rubids were played on `m1d_balance`, so nothing shows yet that the crash is theirs.
+`+0x83c9c3` lies among the campaign AI sites already known (+0x884087, +0x8ada40, +0x8df200).
+
+1. **Oman's areas (only Oman).** It is the only region `move_area` gave an area to. `patrol()`
+   makes a void parent's child an entry for its main area only, so the Abu Dhabi and Masirah islands
+   never had one; the Musandam tip then arrived with its own. By the code Oman has entries for its
+   first and last areas and none between. check_factions tests index < count, not gaps. The move
+   also leaves alone other regions' points near the tip that face Jawf (`patrol()` and
+   `add_border_patrol` retarget those).
+2. **A false Oman-Jawf land link (only Oman and Jawf).** The stale AI boundary (10.27) is also what
+   `patch_trade_network` builds links from, so the transport graph joins Rustaq to Tabuk. Since
+   11.15 the two ends have different owners.
+3. **Clones sharing agents (any campaign).** 10.25 cleared the garrison army on cloned settlements
+   (SGR [12], CAI_GARRISONABLE [0]) but `patch_startpos` keeps the agents (SGR [14],
+   CAI_GARRISONABLE [2]). Armenia's clones are clear (give_army asserts it); Khiva (persia),
+   Banjar (ceylon) and the other templates' are unchecked: check_factions only catches an agent of
+   another owner, and 11.15's scan compared against the base, which would already have the sharing.
+   Fits +0x4f2c13 having happened once before any of these factions existed.
+4. **The field assassin (all five).** Morocco's stands in the field; Wallachia's and Moldavia's
+   agents, which played for years, were copied from a capital. Any field state give_army does not
+   reset comes along.
+
+The `mameluks` permission fixed in 11.15 is a recruitment row, an unlikely cause of a dead container.
+
+`scripts/crash_suspects.py` (read-only) tests 1-3 and part of 4 on a build or a save against vanilla.
+Retest, in order:
+
+1. `python scripts/crash_suspects.py out/m1d_balance/startpos.esf --baseline
+   data/campaigns/main/startpos_vanilla.esf`, then the same on the kept crash save.
+2. Load `yarubid_crash_20261025_2227.empire_save` three times. If it dies on load every time, the
+   damage is in the save and fixes can be tried on it without playing.
+3. A new Ya'rubid campaign on the current build, five end turns.
+4. If that crashes, play five turns of the same build as a far-off faction (Britain). A crash
+   there means it is the build, not playing the Ya'rubids (the AI walks Oman's data in every
+   campaign, so this does not clear suspects 1 and 2).
+5. Then rebuild without `musandam` (`--split najd hejaz oman al_hasa`) and repeat: if the crash
+   goes, it is suspect 1 or 2.
+
 ## 12. Batch 4: Scandinavia, the islands, then the border audit (plan, 2026-10-25)
 
 Survey of the Europe theatre (game-dir `out/split_planning_europe`: `survey.json`, `view_med.png`,
