@@ -46,6 +46,10 @@ TOWN_CLEAR = 2.0           # a town nearer the drawn line than this keeps its di
 RIVER_CLEAR = 0.35
 EDGE_CLEAR = 0.8           # from the parent's outline, away from the line's ends
 STEP = 0.5
+MIN_CORNER = 45.0          # degrees: no corner of a region at the new border is sharper (the user's rule)
+CORNER_AIM = 52.0          # what a border's end is turned to where it would be
+CORNER_ARM = 1.5           # corners are measured over this length each way
+CORNER_REACH = 6.0         # an end is turned over this much of the line
 EPS = 1e-6
 
 
@@ -114,6 +118,36 @@ def longest_straight(pts, tol: float = 0.1) -> float:
                 break
             i += 1
     return best
+
+
+def _angle(a, b) -> float:
+    return math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+
+
+def _opening(land, E) -> tuple[float, float]:
+    """(direction, width) in degrees of the land seen from E on its outline, counter-clockwise
+    from the outline running on from E to the outline running up to it."""
+    P = Point(E)
+    land = shapely.geometry.polygon.orient(land, 1.0)          # land on the left of every ring
+    ring = min((land.exterior, *land.interiors), key=lambda q: q.distance(P))
+    s, arm = ring.project(P), min(CORNER_ARM, ring.length / 4)
+    on, back = (ring.interpolate((s + d) % ring.length).coords[0] for d in (arm, -arm))
+    f = _angle(E, on)
+    return f, (_angle(E, back) - f) % 360
+
+
+def smallest_corner(lines, land) -> float:
+    """The sharpest corner either region has at the border: along it, and at its two ends
+    against the land's outline (a coast or another border)."""
+    out = 180.0
+    for pts in lines:
+        line = LineString(pts)
+        out = min(out, 180 - sharpest_bend(pts, CORNER_ARM))
+        for E, d in ((pts[0], min(CORNER_ARM, line.length)), (pts[-1], max(line.length - CORNER_ARM, 0))):
+            f, width = _opening(land, E)
+            a = (_angle(E, line.interpolate(d).coords[0]) - f) % 360
+            out = min(out, a, abs(width - a))
+    return out
 
 
 # ─── 1. strips and panhandles ─────────────────────────────────────────────────
@@ -190,15 +224,45 @@ def _wander(P: np.ndarray, length: float) -> np.ndarray:
     off = bend * (0.6 * np.sin(2 * np.pi * u / 11.0 + ph[0]) + 0.4 * np.sin(2 * np.pi * u / 17.0 + ph[1]))
     off += min(DRIFT, 0.02 * length) * np.sin(2 * np.pi * u / max(30.0, length / 2) + ph[2])
     d = np.gradient(P, axis=0)
+    # none at a corner, where shifting the line sideways would fold it over itself
+    turn = np.abs(np.diff(np.unwrap(np.arctan2(d[:, 1], d[:, 0])), prepend=0))
+    turn[0] = 0
+    k = int(3 / STEP)
+    near = np.convolve(np.pad(turn, k), np.ones(2 * k + 1), mode="valid")
+    fade = fade * _smooth(np.column_stack([np.exp(-(near / math.radians(40)) ** 2)] * 2), 2.0)[:, 0]
     d /= np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-9)[:, None]
     nrm = np.column_stack([-d[:, 1], d[:, 0]]) * (-1 if flip else 1)
     return P + nrm * (off * fade)[:, None]
 
 
-def smooth_line(pts, land, towns=(), avoid=()) -> list:
+def _turn_ends(P: np.ndarray, land, length: float, which) -> np.ndarray:
+    """Turn the line's ends (`which` of 0, -1) to meet the land's outline at CORNER_AIM or more
+    on both sides, or midway where the land itself is narrower than two such corners."""
+    reach = min(CORNER_REACH, length / 2)
+    P = P.copy()
+    for end in which:
+        Q = P if end == 0 else P[::-1]                         # a view: writes go to P
+        d = np.arange(len(Q)) * length / (len(Q) - 1)
+        f, width = _opening(land, Q[0])
+        a = (_angle(Q[0], Q[min(len(Q) - 1, int(CORNER_ARM / STEP))]) - f) % 360
+        if a > (width + 360) / 2:                              # just outside the outline, on its first side
+            a -= 360
+        want = width / 2 if width < 2 * CORNER_AIM else min(max(a, CORNER_AIM), width - CORNER_AIM)
+        if abs(want - a) < 1e-6:
+            continue
+        flat = min(CORNER_ARM, reach / 3)
+        u = np.clip((d - flat) / (reach - flat), 0, 1)
+        w = (1 - u * u * (3 - 2 * u))[:, None]
+        t = math.radians(f + want)
+        Q[:] = w * (Q[0] + d[:, None] * [math.cos(t), math.sin(t)]) + (1 - w) * Q
+    return P
+
+
+def smooth_line(pts, land, towns=(), avoid=(), ends=(0, -1)) -> list:
     """`pts` smoothed between its fixed ends, inside `land`; `avoid`: (geometry, clearance).
     Where the result comes too close to something the drawn line kept clear of, it is blended
-    back towards the drawn line; returns `pts` itself if that does not settle."""
+    back towards the drawn line. `ends`: those on the land's outline.
+    Returns `pts` itself if that does not settle."""
     raw = LineString(pts)
     L = raw.length
     if L < 3 * STEP:
@@ -207,38 +271,53 @@ def smooth_line(pts, land, towns=(), avoid=()) -> list:
     s = np.linspace(0, L, n)
     B = np.array([raw.interpolate(x).coords[0] for x in s])
     sigma = min(SIGMA, L / 8)
-    T = _wander(_smooth(B, sigma), L)
     limits = [(Point(t), TOWN_CLEAR) for t in towns] + list(avoid)
     limits = [(g, min(clear, 0.98 * g.distance(raw))) for g, clear in limits if g.distance(raw) < 8.0]
     edge = land.boundary
     inner = (s > 2.0) & (s < L - 2.0)
     room = np.array([min(EDGE_CLEAR, 0.98 * edge.distance(Point(b))) for b in B])
     inside = land.buffer(EPS)
-    f = np.ones(n)
     pick = sorted(set(range(0, n, 2)) | {n - 1})
     if len(pick) > 2 and pick[-1] - pick[-2] == 1:
         del pick[-2]
-    for _ in range(60):
-        C = B + f[:, None] * (T - B)
-        C[0], C[-1] = B[0], B[-1]
-        bad = set()
-        for a, b in zip(pick, pick[1:]):
-            seg = LineString([C[a], C[b]])
-            swept = Polygon([*B[a:b + 1], C[b], C[a]]).convex_hull
-            if not inside.covers(seg) or any(seg.distance(g) < d or (d > 0 and swept.intersects(g)) for g, d in limits):
-                bad |= {a, b}
-            elif inner[a] and inner[b] and edge.distance(seg) < min(room[a], room[b]):
-                bad |= {a, b}
-        # on the overlay grid already, so a later split's overlay leaves these points alone
-        out = [tuple(pts[0])] + [(round(float(x), 4), round(float(y), 4)) for x, y in C[pick[1:-1]]] + [tuple(pts[-1])]
-        if not bad:
-            line = LineString(out)
-            if line.is_simple:
-                return list(line.simplify(0.01).coords)
-            bad = set(pick)
-        for i in bad:
-            f *= 1 - 0.5 * np.exp(-((s - s[i]) / 2.0) ** 2)
-    return pts
+
+    def settle(T):
+        f = np.ones(n)
+        for _ in range(60):
+            C = B + f[:, None] * (T - B)
+            C[0], C[-1] = B[0], B[-1]
+            bad = set()
+            for a, b in zip(pick, pick[1:]):
+                seg = LineString([C[a], C[b]])
+                swept = Polygon([*B[a:b + 1], C[b], C[a]]).convex_hull
+                if not inside.covers(seg) or any(seg.distance(g) < d or (d > 0 and swept.intersects(g)) for g, d in limits):
+                    bad |= {a, b}
+                elif inner[a] and inner[b] and edge.distance(seg) < min(room[a], room[b]):
+                    bad |= {a, b}
+            # on the overlay grid already, so a later split's overlay leaves these points alone
+            out = [tuple(pts[0])] + [(round(float(x), 4), round(float(y), 4)) for x, y in C[pick[1:-1]]] + [tuple(pts[-1])]
+            if not bad:
+                line = LineString(out)
+                if line.is_simple:
+                    return list(line.simplify(0.01).coords)
+                bad = set(pick)
+            for i in bad:
+                f *= 1 - 0.5 * np.exp(-((s - s[i]) / 2.0) ** 2)
+        return None
+
+    # gentlest first: a corner still too sharp is smoothed harder, without the bends
+    best, best_corner = pts, -1.0
+    for k, bends in ((1, True), (1, False), (1.5, False), (2, False)):
+        T = _smooth(B, sigma * k)
+        got = settle(_turn_ends(_wander(T, L) if bends else T, land, L, ends))
+        if got is None:
+            continue
+        corner = smallest_corner([got], land) if ends else 180 - sharpest_bend(got)
+        if corner > best_corner:
+            best, best_corner = got, corner
+        if corner >= MIN_CORNER:
+            break
+    return best
 
 
 def _pieces(run, pin):
@@ -320,8 +399,10 @@ def tidy_split(child, parent, *, towns=(), rivers=(), blocks=(), sticky=(), junc
 
     def smoothed(run):
         out = []
-        for pts, free in _pieces(run, pin):
-            q = smooth_line(pts, land, towns, avoid) if free else pts
+        parts = _pieces(run, pin)
+        for i, (pts, free) in enumerate(parts):
+            ends = [e for e, there in ((0, i == 0), (-1, i == len(parts) - 1)) if there]
+            q = smooth_line(pts, land, towns, avoid, ends) if free else pts
             out += q if not out else q[1:]
         return out
 
@@ -339,4 +420,5 @@ def tidy_split(child, parent, *, towns=(), rivers=(), blocks=(), sticky=(), junc
     for nm, ls in (("before", before), ("after", after)):
         rep[f"bend_{nm}"] = max((sharpest_bend(x) for x in ls), default=0.0)
         rep[f"straight_{nm}"] = max((longest_straight(x) for x in ls), default=0.0)
+        rep[f"corner_{nm}"] = smallest_corner(ls, land)
     return c, p, rep

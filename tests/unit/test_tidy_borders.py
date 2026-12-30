@@ -51,6 +51,20 @@ def test_corner_is_rounded_and_ruler_lines_bend():
     assert c.hausdorff_distance(c0) < 3                      # still the border that was drawn
 
 
+@pytest.mark.parametrize("side", [
+    Polygon([(-1, 15), (40, 20), (-1, 27)]),                         # a pointed panhandle
+    Polygon([(-1, -1), (55, -1), (-1, 18)]),                         # runs into the coast at 19 degrees
+    Polygon([(15, 41), (22, 8), (28, 41)]),                          # a narrow wedge
+    Polygon([(-1, 5), (45, 5), (20, 25), (45, 30), (-1, 32)]),       # a sharp notch
+])
+def test_no_corner_is_sharper_than_45_degrees(side):
+    land = box(0, 0, 60, 40)
+    c0, p0, (c, p, rep) = cut(land, side)
+    assert_partition(land, c, p)
+    assert rep["corner_before"] < 45 <= rep["corner_after"]
+    assert tidy.smallest_corner(tidy.shared_lines(c0, p0), land) == pytest.approx(rep["corner_before"])
+
+
 def test_same_input_gives_the_same_border():
     land, side = box(0, 0, 60, 40), Polygon([(-1, -1), (30, -1), (30, 25), (-1, 25)])
     assert cut(land, side)[2][0].equals_exact(cut(land, side)[2][0], 0)

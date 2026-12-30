@@ -2951,6 +2951,11 @@ splines) comes from the tidied shape:
 * **line**: Gaussian smoothing (2 units) and slight bends on straight legs, phases hashed from the
   end points, so a rebuild repeats them. Towns (existing ones and every position in `SPECS`),
   rivers, inner mountain zones, the `avoid` gap and the grid's edge (`min_y`) hold the line back.
+* **corners** (the user's rule): no corner of a region at the new border is sharper than 45 degrees,
+  measured over 1.5 units each way: along the line, and at its ends against the coast or border it
+  meets. The last 6 units are turned to meet it at 52 or more; a line still too sharp is smoothed
+  harder. Where a town, river or coast prevents it the split prints a WARNING. On made-up land the
+  drawn borders broke the rule in 249 of 422 random splits, the tidied ones in 2.
 
 The parent's own outline never moves: vanilla borders, coasts and Jawf's edge are as before.
 `--drawn-borders` cuts along the drawn lines as builds up to here did.

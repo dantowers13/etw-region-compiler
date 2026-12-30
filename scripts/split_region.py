@@ -38,7 +38,7 @@ from shapely.strtree import STRtree
 from shapely.ops import unary_union
 
 from etwpc.compiler.mesh import NONE, Mesh, packed
-from etwpc.compiler.tidy import tidy_split
+from etwpc.compiler.tidy import MIN_CORNER, tidy_split
 from etwpc.io.esf_reader import ESFReader
 from etwpc.io.esf_types import ESFNode, ESFPrimitive
 from etwpc.io.esf_writer import ESFWriter
@@ -368,8 +368,10 @@ def split_regions_esf(root, spec, tidy: bool = True) -> dict:
             pin=unary_union(pins) if pins else None)
         side = side.union(child).difference(parent)
         print(f"  border tidied: {rep['strips']} thin strips absorbed ({rep['strip_area']:.1f}), {rep['lined_up']} ends "
-              f"lined up; sharpest bend {rep['bend_before']:.0f} -> {rep['bend_after']:.0f} degrees, longest straight "
+              f"lined up; sharpest corner {rep['corner_before']:.0f} -> {rep['corner_after']:.0f} degrees, longest straight "
               f"stretch {rep['straight_before']:.1f} -> {rep['straight_after']:.1f}")
+        if rep["corner_after"] < MIN_CORNER:
+            print(f"  WARNING: a corner stays sharper than {MIN_CORNER:.0f} degrees (a town, river or coast is in the way)")
     for nm, g in (("child", child), ("parent", parent)):
         parts = [(round(x.area, 6), tuple(round(c, 3) for c in x.representative_point().coords[0]),
                   [round(Polygon(h).area, 6) for h in getattr(x, "interiors", [])]) for x in getattr(g, "geoms", [g])]
